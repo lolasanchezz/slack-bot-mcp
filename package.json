@@ -1,0 +1,30 @@
+{
+  "name": "slack-readonly-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A small, read-only Slack MCP server to use as a custom connector in Claude.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --experimental-strip-types --test test/auth.test.ts",
+    "test": "next build && node --experimental-strip-types --test test/*.test.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "mcp-handler": "^2.4.0",
+    "next": "^16.4.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/react": "^19.3.3",
+    "typescript": "^5.9.3"
+  }
+}
