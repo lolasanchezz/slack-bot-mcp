@@ -23,7 +23,7 @@ export class SlackError extends Error {
   constructor(code: string, needed?: string) {
     super(
       code === "missing_scope" && needed
-        ? `Slack says the token is missing the "${needed}" scope. Add it under User Token Scopes in the Slack app, then reinstall the app and update SLACK_USER_TOKEN.`
+        ? `Slack says the token is missing the "${needed}" scope. Add it under User Token Scopes in the Slack app, then reinstall the app and update SLACK_USER_TOKEN (or, with Sign in with Slack, remove and re-add the connector).`
         : `Slack API error: ${code}`,
     );
     this.code = code;

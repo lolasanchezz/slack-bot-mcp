@@ -55,12 +55,17 @@ before(async () => {
   app = spawn("npx", ["next", "start", "-p", String(APP_PORT), "-H", "127.0.0.1"], {
     env: { ...process.env, SLACK_USER_TOKEN: TOKEN, MCP_SECRET: SECRET, SLACK_API_BASE: `http://127.0.0.1:${SLACK_PORT}/api`, NEXT_TELEMETRY_DISABLED: "1" },
     stdio: "ignore",
+    detached: true, // own process group, so the whole server tree stops afterwards
   });
   await waitUp();
 });
 
 after(() => {
-  app?.kill();
+  if (app?.pid) {
+    try {
+      process.kill(-app.pid, "SIGTERM");
+    } catch {}
+  }
   slack?.close();
 });
 

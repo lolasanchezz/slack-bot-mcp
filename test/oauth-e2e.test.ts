@@ -1,0 +1,283 @@
+// End-to-end "Sign in with Slack": Claude's side of the OAuth dance, against the
+// built Next.js server and a fake Slack. Run `npm run build` first.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  startMockSlack,
+  calls,
+  revoked,
+  TOKEN,
+  TOKEN2,
+  SLACK_CLIENT_ID,
+  SLACK_CLIENT_SECRET,
+  GOOD_SLACK_CODE,
+} from "./mock-slack.ts";
+
+const SLACK_PORT = 48721;
+const APP_PORT = 48722;
+const SECRET = "test-secret-0123456789-abcdefghijklmnop";
+const KEY = "oauth-key-0123456789-abcdefghijklmnopqrstuv";
+const BASE = `http://127.0.0.1:${APP_PORT}`;
+const CLAUDE_CB = "https://claude.ai/api/mcp/auth_callback";
+let app: ChildProcess;
+let slack: Awaited<ReturnType<typeof startMockSlack>>;
+
+async function waitUp() {
+  for (let i = 0; i < 100; i++) {
+    try {
+      await fetch(`${BASE}/api/mcp`);
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+  throw new Error("server didn't start");
+}
+
+let id = 0;
+async function rpc(url: string, method: string, params: unknown = {}, headers: Record<string, string> = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+  });
+  const text = await res.text();
+  if (res.status !== 200) return { status: res.status, text, headers: res.headers };
+  const ct = res.headers.get("content-type") ?? "";
+  const json = ct.includes("event-stream")
+    ? JSON.parse(text.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).join(""))
+    : JSON.parse(text);
+  return { status: 200, json, headers: res.headers };
+}
+
+async function whoami(headers: Record<string, string>, url = `${BASE}/api/mcp`) {
+  const r = await rpc(url, "tools/call", { name: "slack_whoami", arguments: {} }, headers);
+  assert.equal(r.status, 200, (r as any).text);
+  return JSON.parse(r.json.result.content[0].text);
+}
+
+const pkce = () => {
+  const verifier = randomBytes(32).toString("base64url");
+  return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") };
+};
+
+async function registerClient(body: Record<string, unknown> = { redirect_uris: [CLAUDE_CB], client_name: "Claude" }) {
+  const res = await fetch(`${BASE}/oauth/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  return { status: res.status, body: (await res.json()) as any };
+}
+
+/** Walks authorize -> Slack -> callback and returns the code Claude would get. */
+async function getCode(clientId: string, challenge: string, state = "claude-state-123") {
+  const a = await fetch(
+    `${BASE}/oauth/authorize?` +
+      new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: CLAUDE_CB, state, code_challenge: challenge, code_challenge_method: "S256", resource: `${BASE}/api/mcp` }),
+    { redirect: "manual" },
+  );
+  assert.equal(a.status, 302);
+  const toSlack = new URL(a.headers.get("location")!);
+  assert.equal(toSlack.pathname, "/oauth/v2/authorize");
+  assert.equal(toSlack.searchParams.get("client_id"), SLACK_CLIENT_ID);
+  assert.match(toSlack.searchParams.get("user_scope")!, /search:read/);
+  assert.equal(toSlack.searchParams.get("scope"), null, "asks for user scopes only, no bot");
+  assert.equal(toSlack.searchParams.get("redirect_uri"), `${BASE}/oauth/slack/callback`);
+  const slackState = toSlack.searchParams.get("state")!;
+
+  const cb = await fetch(`${BASE}/oauth/slack/callback?` + new URLSearchParams({ code: GOOD_SLACK_CODE, state: slackState }), { redirect: "manual" });
+  assert.equal(cb.status, 302);
+  const back = new URL(cb.headers.get("location")!);
+  assert.equal(`${back.origin}${back.pathname}`, CLAUDE_CB);
+  assert.equal(back.searchParams.get("state"), state);
+  return { code: back.searchParams.get("code")!, slackState };
+}
+
+async function tokenRequest(params: Record<string, string>, headers: Record<string, string> = {}) {
+  const res = await fetch(`${BASE}/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
+    body: new URLSearchParams(params),
+  });
+  return { status: res.status, body: (await res.json()) as any };
+}
+
+before(async () => {
+  slack = await startMockSlack(SLACK_PORT);
+  app = spawn("npx", ["next", "start", "-p", String(APP_PORT), "-H", "127.0.0.1"], {
+    env: {
+      ...process.env,
+      SLACK_USER_TOKEN: TOKEN,
+      MCP_SECRET: SECRET,
+      SLACK_CLIENT_ID,
+      SLACK_CLIENT_SECRET,
+      OAUTH_ENCRYPTION_KEY: KEY,
+      SLACK_API_BASE: `http://127.0.0.1:${SLACK_PORT}/api`,
+      SLACK_OAUTH_BASE: `http://127.0.0.1:${SLACK_PORT}`,
+      NEXT_TELEMETRY_DISABLED: "1",
+    },
+    stdio: "ignore",
+    detached: true, // own process group, so the whole server tree stops afterwards
+  });
+  await waitUp();
+});
+
+after(() => {
+  if (app?.pid) {
+    try {
+      process.kill(-app.pid, "SIGTERM");
+    } catch {}
+  }
+  slack?.close();
+});
+
+test("no token: 401 that points Claude at the sign-in metadata", async () => {
+  const r = await rpc(`${BASE}/api/mcp`, "initialize", {});
+  assert.equal(r.status, 401);
+  assert.equal(r.headers.get("www-authenticate"), `Bearer resource_metadata="${BASE}/.well-known/oauth-protected-resource/api/mcp"`);
+  const bad = await rpc(`${BASE}/api/mcp`, "initialize", {}, { authorization: "Bearer not-a-real-token-at-all-0123456789abcdefghij" });
+  assert.equal(bad.status, 401);
+});
+
+test("discovery metadata", async () => {
+  for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/api/mcp"]) {
+    const prm: any = await (await fetch(`${BASE}${path}`)).json();
+    assert.equal(prm.resource, `${BASE}/api/mcp`);
+    assert.deepEqual(prm.authorization_servers, [BASE]);
+  }
+  const as: any = await (await fetch(`${BASE}/.well-known/oauth-authorization-server`)).json();
+  assert.equal(as.issuer, BASE);
+  assert.equal(as.authorization_endpoint, `${BASE}/oauth/authorize`);
+  assert.equal(as.token_endpoint, `${BASE}/oauth/token`);
+  assert.equal(as.registration_endpoint, `${BASE}/oauth/register`);
+  assert.deepEqual(as.code_challenge_methods_supported, ["S256"]);
+});
+
+test("registration only accepts Claude's callback and loopback addresses", async () => {
+  assert.equal((await registerClient()).status, 201);
+  assert.equal((await registerClient({ redirect_uris: ["http://localhost:6274/oauth/callback"] })).status, 201);
+  const evil = await registerClient({ redirect_uris: ["https://evil.example/callback"] });
+  assert.equal(evil.status, 400);
+  assert.equal(evil.body.error, "invalid_redirect_uri");
+  assert.equal((await registerClient({ redirect_uris: [] })).status, 400);
+});
+
+test("full sign-in: each person reads their own Slack, the secret link still reads the owner's", async () => {
+  const { body: client } = await registerClient();
+  const { verifier, challenge } = pkce();
+  const { code } = await getCode(client.client_id, challenge);
+
+  const wrong = await tokenRequest({ grant_type: "authorization_code", code, client_id: client.client_id, redirect_uri: CLAUDE_CB, code_verifier: "wrong-verifier-wrong-verifier-wrong-verifier" });
+  assert.equal(wrong.status, 400);
+  assert.equal(wrong.body.error, "invalid_grant");
+
+  const t = await tokenRequest({ grant_type: "authorization_code", code, client_id: client.client_id, redirect_uri: CLAUDE_CB, code_verifier: verifier });
+  assert.equal(t.status, 200, JSON.stringify(t.body));
+  assert.equal(t.body.token_type, "Bearer");
+  assert.ok(t.body.refresh_token);
+  assert.ok(!t.body.access_token.includes("xoxp"), "the Slack token is never visible in the access token");
+
+  const auth = { authorization: `Bearer ${t.body.access_token}` };
+  const init = await rpc(`${BASE}/api/mcp`, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } }, auth);
+  assert.equal(init.status, 200);
+
+  // Run both identities at once to make sure requests never borrow each other's token.
+  const results = await Promise.all(
+    Array.from({ length: 6 }, (_, i) => (i % 2 ? whoami(auth) : whoami({}, `${BASE}/api/mcp/${SECRET}`))),
+  );
+  results.forEach((r, i) => assert.equal(r.user_id, i % 2 ? "U2" : "U1"));
+  assert.equal((await whoami({ authorization: `Bearer ${SECRET}` })).user_id, "U1");
+});
+
+test("tokens can't be swapped between kinds or clients", async () => {
+  const { body: a } = await registerClient();
+  const { body: b } = await registerClient();
+  const { verifier, challenge } = pkce();
+  const { code, slackState } = await getCode(a.client_id, challenge);
+
+  // a code issued to client A doesn't work for client B
+  const cross = await tokenRequest({ grant_type: "authorization_code", code, client_id: b.client_id, code_verifier: verifier });
+  assert.equal(cross.body.error, "invalid_grant");
+
+  // a code or a state can't be used as an access token
+  assert.equal((await rpc(`${BASE}/api/mcp`, "initialize", {}, { authorization: `Bearer ${code}` })).status, 401);
+  assert.equal((await rpc(`${BASE}/api/mcp`, "initialize", {}, { authorization: `Bearer ${slackState}` })).status, 401);
+
+  const t = await tokenRequest({ grant_type: "authorization_code", code, client_id: a.client_id, code_verifier: verifier });
+  // an access token isn't a refresh token, and a client ID isn't either
+  assert.equal((await tokenRequest({ grant_type: "refresh_token", refresh_token: t.body.access_token, client_id: a.client_id })).body.error, "invalid_grant");
+  assert.equal((await tokenRequest({ grant_type: "refresh_token", refresh_token: t.body.refresh_token, client_id: b.client_id })).body.error, "invalid_grant");
+  // a made-up client is refused
+  assert.equal((await tokenRequest({ grant_type: "refresh_token", refresh_token: t.body.refresh_token, client_id: "made-up" })).status, 401);
+});
+
+test("refresh works until the person revokes the app in Slack", async () => {
+  const { body: client } = await registerClient();
+  const { verifier, challenge } = pkce();
+  const { code } = await getCode(client.client_id, challenge);
+  const t = await tokenRequest({ grant_type: "authorization_code", code, client_id: client.client_id, code_verifier: verifier });
+
+  const r = await tokenRequest({ grant_type: "refresh_token", refresh_token: t.body.refresh_token, client_id: client.client_id });
+  assert.equal(r.status, 200);
+  assert.equal((await whoami({ authorization: `Bearer ${r.body.access_token}` })).user_id, "U2");
+
+  revoked.add(TOKEN2);
+  try {
+    const dead = await tokenRequest({ grant_type: "refresh_token", refresh_token: r.body.refresh_token, client_id: client.client_id });
+    assert.equal(dead.status, 400);
+    assert.equal(dead.body.error, "invalid_grant");
+  } finally {
+    revoked.delete(TOKEN2);
+  }
+});
+
+test("declining on Slack sends an error back to Claude", async () => {
+  const { body: client } = await registerClient();
+  const { challenge } = pkce();
+  const a = await fetch(
+    `${BASE}/oauth/authorize?` + new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: CLAUDE_CB, state: "s1", code_challenge: challenge, code_challenge_method: "S256" }),
+    { redirect: "manual" },
+  );
+  const slackState = new URL(a.headers.get("location")!).searchParams.get("state")!;
+  const cb = await fetch(`${BASE}/oauth/slack/callback?` + new URLSearchParams({ error: "access_denied", state: slackState }), { redirect: "manual" });
+  const back = new URL(cb.headers.get("location")!);
+  assert.equal(back.searchParams.get("error"), "access_denied");
+  assert.equal(back.searchParams.get("state"), "s1");
+  assert.equal(back.searchParams.get("code"), null);
+});
+
+test("authorize refuses a bad client or redirect without redirecting, and requires PKCE", async () => {
+  const bad = await fetch(`${BASE}/oauth/authorize?client_id=nope&redirect_uri=${encodeURIComponent(CLAUDE_CB)}&response_type=code`, { redirect: "manual" });
+  assert.equal(bad.status, 400);
+  const { body: client } = await registerClient();
+  const otherRedirect = await fetch(
+    `${BASE}/oauth/authorize?` + new URLSearchParams({ client_id: client.client_id, redirect_uri: "https://evil.example/cb", response_type: "code" }),
+    { redirect: "manual" },
+  );
+  assert.equal(otherRedirect.status, 400);
+  const noPkce = await fetch(`${BASE}/oauth/authorize?` + new URLSearchParams({ client_id: client.client_id, redirect_uri: CLAUDE_CB, response_type: "code", state: "x" }), { redirect: "manual" });
+  assert.equal(noPkce.status, 302);
+  assert.equal(new URL(noPkce.headers.get("location")!).searchParams.get("error"), "invalid_request");
+});
+
+test("a forged or stale Slack callback is refused", async () => {
+  const r = await fetch(`${BASE}/oauth/slack/callback?code=${GOOD_SLACK_CODE}&state=forged-state-forged-state-forged-state-forged`, { redirect: "manual" });
+  assert.equal(r.status, 400);
+});
+
+test("confidential clients must send their secret", async () => {
+  const { body: client } = await registerClient({ redirect_uris: [CLAUDE_CB], token_endpoint_auth_method: "client_secret_post" });
+  assert.ok(client.client_secret);
+  const { verifier, challenge } = pkce();
+  const { code } = await getCode(client.client_id, challenge);
+  const noSecret = await tokenRequest({ grant_type: "authorization_code", code, client_id: client.client_id, code_verifier: verifier });
+  assert.equal(noSecret.status, 401);
+  const basic = Buffer.from(`${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`).toString("base64");
+  const ok = await tokenRequest({ grant_type: "authorization_code", code, code_verifier: verifier }, { authorization: `Basic ${basic}` });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+});
+
+test("Slack was only ever asked to read, plus the one sign-in exchange", () => {
+  const allowed = new Set(["oauth.v2.access", "auth.test", "search.messages", "users.conversations", "conversations.history", "conversations.replies", "conversations.info", "users.info", "users.lookupByEmail"]);
+  for (const c of calls) assert.ok(allowed.has(c.method), c.method);
+  assert.ok(calls.some((c) => c.auth === `Bearer ${TOKEN2}`));
+});
