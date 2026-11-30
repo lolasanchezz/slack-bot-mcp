@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { currentIdentity } from "./context.ts";
 import { SlackClient, SlackError, looksLikeConversationId, toSlackTs, tsToIso } from "./slack";
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
@@ -15,10 +16,12 @@ function fail(err: unknown): ToolResult {
   return { content: [{ type: "text", text: msg }], isError: true };
 }
 
+/** Builds a client for whoever this request runs as. Never falls back to another person's token. */
 function makeClient(): SlackClient {
-  const token = process.env.SLACK_USER_TOKEN;
-  if (!token) throw new Error("SLACK_USER_TOKEN isn't set on the server.");
-  return new SlackClient(token, process.env.SLACK_API_BASE || undefined);
+  const who = currentIdentity();
+  if (!who) throw new Error("No signed-in Slack identity for this request.");
+  if (!who.slackToken) throw new Error("SLACK_USER_TOKEN isn't set on the server.");
+  return new SlackClient(who.slackToken, process.env.SLACK_API_BASE || undefined);
 }
 
 /** Wraps a handler so each call gets a fresh client (and name cache) and errors become tool errors. */

@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test:unit": "node --experimental-strip-types --test test/auth.test.ts",
+    "test:unit": "node --experimental-strip-types --test test/auth.test.ts test/oauth.test.ts",
     "test": "next build && node --experimental-strip-types --test test/*.test.ts"
   },
   "engines": {
